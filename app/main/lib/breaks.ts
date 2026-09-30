@@ -1,4 +1,5 @@
 import { PowerMonitor } from "electron";
+import log from "electron-log";
 import moment from "moment";
 import { BreakTime } from "../../types/breaks";
 import { IpcChannel } from "../../types/ipc";
@@ -14,21 +15,87 @@ import { getSettings } from "./store";
 import { buildTray } from "./tray";
 import { createBreakWindows } from "./windows";
 
-let powerMonitor: PowerMonitor;
+// Helper function to strip HTML tags from text
+function stripHtml(html: string): string {
+  // First convert <br> tags to spaces
+  return html
+    .replace(/<br\s*\/?>/gi, " ")
+    .replace(/<[^>]*>/g, "")
+    .trim();
+}
+
+type SystemIdleMonitor = Pick<PowerMonitor, "getSystemIdleState">;
+
+let powerMonitor: SystemIdleMonitor;
 let breakTime: BreakTime = null;
 let havingBreak = false;
 let postponedCount = 0;
 let idleStart: Date | null = null;
 let lockStart: Date | null = null;
 let lastTick: Date | null = null;
+let startedFromTray = false;
+
+let lastCompletedBreakTime: Date | null = new Date();
+let currentBreakStartTime: Date | null = null;
 
 export function getBreakTime(): BreakTime {
   return breakTime;
 }
 
-export function getBreakLength(): Date {
+export function getBreakLengthSeconds(): number {
   const settings: Settings = getSettings();
-  return settings.breakLength;
+  return settings.breakLengthSeconds;
+}
+
+export function getTimeSinceLastBreak(): number | null {
+  const now = moment();
+  const lastBreak = moment(lastCompletedBreakTime);
+  return now.diff(lastBreak, "seconds");
+}
+
+export function getTimeSinceLastCompletedBreak(): number | null {
+  const now = moment();
+  const lastBreak = moment(lastCompletedBreakTime);
+  return now.diff(lastBreak, "seconds");
+}
+
+export function startBreakTracking(): void {
+  currentBreakStartTime = new Date();
+}
+
+export function resetTimeSinceLastBreak(context: string): void {
+  lastCompletedBreakTime = new Date();
+  log.info(context);
+  buildTray();
+}
+
+function markBreakCompleted(context: string): void {
+  resetTimeSinceLastBreak(context);
+  currentBreakStartTime = null;
+}
+
+export function completeBreakTracking(breakDurationMs: number): void {
+  if (!currentBreakStartTime) return;
+
+  const settings = getSettings();
+  const requiredDurationMs = settings.breakLengthSeconds * 1000;
+  const halfRequiredDuration = requiredDurationMs / 2;
+
+  if (breakDurationMs >= halfRequiredDuration) {
+    markBreakCompleted(
+      `Break completed [duration=${Math.round(
+        breakDurationMs / 1000,
+      )}s] [required=${settings.breakLengthSeconds}s]`,
+    );
+  } else {
+    log.info(
+      `Break too short [duration=${Math.round(
+        breakDurationMs / 1000,
+      )}s] [required=${settings.breakLengthSeconds}s]`,
+    );
+  }
+
+  currentBreakStartTime = null;
 }
 
 function zeroPad(n: number) {
@@ -36,20 +103,18 @@ function zeroPad(n: number) {
   return nStr.length === 1 ? `0${nStr}` : nStr;
 }
 
-function getSeconds(date: Date): number {
-  return (
-    date.getHours() * 60 * 60 + date.getMinutes() * 60 + date.getSeconds() || 1
-  ); // can't be 0
+function getSecondsFromSettings(seconds: number): number {
+  return seconds || 1; // can't be 0
 }
 
 function getIdleResetSeconds(): number {
   const settings: Settings = getSettings();
-  return getSeconds(new Date(settings.idleResetLength));
+  return getSecondsFromSettings(settings.idleResetLengthSeconds);
 }
 
 function getBreakSeconds(): number {
   const settings: Settings = getSettings();
-  return getSeconds(new Date(settings.breakFrequency));
+  return getSecondsFromSettings(settings.breakFrequencySeconds);
 }
 
 function createIdleNotification() {
@@ -75,41 +140,59 @@ function createIdleNotification() {
 
   if (settings.idleResetNotification) {
     showNotification(
-      "Break countdown reset",
-      `Idle for ${zeroPad(idleHours)}:${zeroPad(idleMinutes)}:${zeroPad(
-        idleSeconds
-      )}`
+      "Break automatically detected",
+      `Away for ${zeroPad(idleHours)}:${zeroPad(idleMinutes)}:${zeroPad(
+        idleSeconds,
+      )}`,
     );
   }
 }
 
-export function createBreak(isPostpone = false): void {
+export function scheduleNextBreak(isPostpone = false): void {
   const settings: Settings = getSettings();
 
   if (idleStart) {
     createIdleNotification();
     idleStart = null;
     postponedCount = 0;
+
+    resetTimeSinceLastBreak("Break auto-detected via idle reset");
   }
 
-  const freq = new Date(
-    isPostpone ? settings.postponeLength : settings.breakFrequency
-  );
+  const seconds = isPostpone
+    ? settings.postponeLengthSeconds
+    : settings.breakFrequencySeconds;
 
-  breakTime = moment()
-    .add(freq.getHours(), "hours")
-    .add(freq.getMinutes(), "minutes")
-    .add(freq.getSeconds(), "seconds");
+  breakTime = moment().add(seconds, "seconds");
+
+  log.info(
+    `Scheduling next break [isPostpone=${isPostpone}] [seconds=${seconds}] [postponeLength=${settings.postponeLengthSeconds}] [frequency=${settings.breakFrequencySeconds}] [scheduledFor=${breakTime.format("HH:mm:ss")}]`,
+  );
 
   buildTray();
 }
 
 export function endPopupBreak(): void {
-  if (breakTime !== null && breakTime < moment()) {
-    breakTime = null;
-    havingBreak = false;
-    postponedCount = 0;
+  if (currentBreakStartTime) {
+    const breakDurationMs = Date.now() - currentBreakStartTime.getTime();
+    completeBreakTracking(breakDurationMs);
   }
+
+  log.info("Break ended");
+  const existingBreakTime = breakTime;
+  const now = moment();
+  havingBreak = false;
+  startedFromTray = false;
+
+  // If there's no future break scheduled, create a normal break
+  if (!existingBreakTime || existingBreakTime <= now) {
+    postponedCount = 0;
+    breakTime = null;
+    scheduleNextBreak();
+  }
+  // If there's already a future break scheduled (from snooze/skip), keep it
+
+  buildTray();
 }
 
 export function getAllowPostpone(): boolean {
@@ -117,39 +200,63 @@ export function getAllowPostpone(): boolean {
   return !settings.postponeLimit || postponedCount < settings.postponeLimit;
 }
 
-export function postponeBreak(): void {
+export function postponeBreak(action = "snoozed"): void {
   postponedCount++;
   havingBreak = false;
-  createBreak(true);
+  log.info(`Break ${action} [count=${postponedCount}]`);
+
+  if (action === "skipped") {
+    log.info("Creating break with normal frequency");
+    scheduleNextBreak();
+  } else {
+    log.info("Creating break with postpone length");
+    scheduleNextBreak(true);
+  }
 }
 
 function doBreak(): void {
   havingBreak = true;
 
   const settings: Settings = getSettings();
+  log.info(`Break started [type=${settings.notificationType}]`);
+
+  if (
+    settings.notificationType === NotificationType.Notification ||
+    settings.immediatelyStartBreaks ||
+    startedFromTray
+  ) {
+    startBreakTracking();
+  }
 
   if (settings.notificationType === NotificationType.Notification) {
-    showNotification(settings.breakTitle, settings.breakMessage);
+    showNotification("Time for a break!", stripHtml(settings.breakMessage));
     if (settings.soundType !== SoundType.None) {
-      sendIpc(IpcChannel.SoundStartPlay, settings.soundType);
+      sendIpc(
+        IpcChannel.SoundStartPlay,
+        settings.soundType,
+        settings.breakSoundVolume,
+      );
     }
+    markBreakCompleted("Break completed [type=notification]");
     havingBreak = false;
-    createBreak();
+    scheduleNextBreak();
   }
 
   if (settings.notificationType === NotificationType.Popup) {
     createBreakWindows();
   }
+
+  buildTray();
 }
 
-export function checkInWorkingHours(): boolean {
-  const settings: Settings = getSettings();
-
+function checkInWorkingHoursAt(
+  now: moment.Moment,
+  settings: Settings,
+): boolean {
   if (!settings.workingHoursEnabled) {
     return true;
   }
 
-  const now = moment();
   const currentMinutes = now.hours() * 60 + now.minutes();
   const dayOfWeek = now.day();
 
@@ -171,8 +278,12 @@ export function checkInWorkingHours(): boolean {
 
   return todaySettings.ranges.some(
     (range) =>
-      currentMinutes >= range.fromMinutes && currentMinutes <= range.toMinutes
+      currentMinutes >= range.fromMinutes && currentMinutes <= range.toMinutes,
   );
+}
+
+export function checkInWorkingHours(): boolean {
+  return checkInWorkingHoursAt(moment(), getSettings());
 }
 
 enum IdleState {
@@ -186,7 +297,7 @@ export function checkIdle(): boolean {
   const settings: Settings = getSettings();
 
   const state: IdleState = powerMonitor.getSystemIdleState(
-    getIdleResetSeconds()
+    getIdleResetSeconds(),
   ) as IdleState;
 
   if (state === IdleState.Locked) {
@@ -195,7 +306,7 @@ export function checkIdle(): boolean {
       return false;
     } else {
       const lockSeconds = Number(
-        ((+new Date() - +lockStart) / 1000).toFixed(0)
+        ((+new Date() - +lockStart) / 1000).toFixed(0),
       );
       return lockSeconds > getIdleResetSeconds();
     }
@@ -208,6 +319,10 @@ export function checkIdle(): boolean {
   }
 
   return state === IdleState.Idle;
+}
+
+export function isHavingBreak(): boolean {
+  return havingBreak;
 }
 
 function checkShouldHaveBreak(): boolean {
@@ -227,11 +342,28 @@ function checkBreak(): void {
 }
 
 export function startBreakNow(): void {
+  startedFromTray = true;
   breakTime = moment();
+  doBreak();
+}
+
+export function wasStartedFromTray(): boolean {
+  return startedFromTray;
 }
 
 function tick(): void {
   try {
+    const settings = getSettings();
+    const now = moment();
+    const inWorkingHours = checkInWorkingHoursAt(now, settings);
+    const wasInWorkingHours = lastTick
+      ? checkInWorkingHoursAt(moment(lastTick), settings)
+      : inWorkingHours;
+
+    if (!wasInWorkingHours && inWorkingHours) {
+      resetTimeSinceLastBreak("Reset time since last break [working-hours]");
+    }
+
     const shouldHaveBreak = checkShouldHaveBreak();
 
     // This can happen if the computer is put to sleep. In this case, we want
@@ -243,18 +375,23 @@ function tick(): void {
     const breakSeconds = getBreakSeconds();
     const lockSeconds = lockStart && Math.abs(+new Date() - +lockStart) / 1000;
 
-    if (lockStart && lockSeconds !== null && lockSeconds > breakSeconds) {
-      // The computer has been locked for longer than the break period. In this
-      // case, it's not particularly helpful to show an idle reset
-      // notification, so unset idle start
-      idleStart = null;
-      lockStart = null;
-    } else if (secondsSinceLastTick > breakSeconds) {
+    if (secondsSinceLastTick > breakSeconds) {
       // The computer has been slept for longer than the break period. In this
       // case, it's not particularly helpful to show an idle reset
       // notification, so just reset the break
       lockStart = null;
       breakTime = null;
+      resetTimeSinceLastBreak("Break auto-detected via system suspension");
+    } else if (
+      lockStart &&
+      lockSeconds !== null &&
+      lockSeconds > breakSeconds
+    ) {
+      // The computer has been locked for longer than the break period. In this
+      // case, it's not particularly helpful to show an idle reset
+      // notification, so unset idle start
+      idleStart = null;
+      lockStart = null;
     } else if (secondsSinceLastTick > getIdleResetSeconds()) {
       //  If idleStart exists, it means we were idle before the computer slept.
       //  If it doesn't exist, count the computer going unresponsive as the
@@ -263,12 +400,14 @@ function tick(): void {
         lockStart = null;
         idleStart = lastTick;
       }
-      createBreak();
+      scheduleNextBreak();
     }
 
     if (!shouldHaveBreak && !havingBreak && breakTime) {
       if (checkIdle()) {
-        idleStart = new Date();
+        const idleResetSeconds = getIdleResetSeconds();
+        // Calculate when idle actually started by subtracting idle duration
+        idleStart = new Date(Date.now() - idleResetSeconds * 1000);
       }
       breakTime = null;
       buildTray();
@@ -276,7 +415,7 @@ function tick(): void {
     }
 
     if (shouldHaveBreak && !breakTime) {
-      createBreak();
+      scheduleNextBreak();
       return;
     }
 
@@ -290,13 +429,13 @@ function tick(): void {
 
 let tickInterval: NodeJS.Timeout;
 
-export function initBreaks(): void {
-  powerMonitor = require("electron").powerMonitor;
+export function initBreaks(systemIdleMonitor?: SystemIdleMonitor): void {
+  powerMonitor = systemIdleMonitor ?? require("electron").powerMonitor;
 
   const settings: Settings = getSettings();
 
   if (settings.breaksEnabled) {
-    createBreak();
+    scheduleNextBreak();
   }
 
   if (tickInterval) {
